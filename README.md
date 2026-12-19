@@ -6,9 +6,9 @@
 
 该脚本具备以下功能：
 
-- **阅读时长调节**：默认计入排行榜和挑战赛，时长可调节，默认为60分钟。
-- **定时运行推送**：可部署在GitHub Action/服务器上，支持每天定时运行并推送结果到微信。
-- **Cookie自动更新**：脚本能自动获取并更新Cookie，一次部署后面无需其它操作。
+- **阅读时长调节**：默认计入排行榜和挑战赛，时长可调节，默认 40 次共 20 分钟。
+- **定时运行推送**。Docker 定时运行并按配置推送结果。本仓库的 GitHub Actions 仅保留手动触发。
+- **登录续期**。每次启动时尝试续期，Docker 部署会保存更新后的登录状态。服务端撤销登录后仍需要重新登录。
 - **轻量化设计**：本脚本实现了轻量化的编写，部署服务器/GIthub action后到点运行，无需额外硬件。
 
 ***
@@ -58,71 +58,29 @@
 [![视频教程](https://github.com/user-attachments/assets/ec144869-3dbb-40fe-9bc5-f8bf1b5fce3c)](https://www.bilibili.com/video/BV1kJ6gY3En3/ "点击查看视频")
 
 
-### 方法二： 服务器运行（docker部署）
+### 方法二　服务器运行（Docker Compose）
 
-**步骤1：** 创建 docker-compose.yml 文件
-
-```yaml
-services:
-  wxread:
-    image: ghcr.io/findmover/wxread:latest
-    container_name: wxread
-    restart: unless-stopped
-
-    environment:
-      TZ: "Asia/Shanghai"
-      
-      # 阅读次数（每次 30 秒），默认40为20分钟
-      READ_NUM: 40
-      
-      # 微信读书 curl bash 命令（必需）
-      # 使用 | 表示多行字符串，下一行开始粘贴完整的 curl 命令
-      WXREAD_CURL_BASH: |
-        curl 'https://weread.qq.com/web/book/read' \
-        -H 'accept: application/json, text/plain, */*' \
-        .....
-      
-      # 定时任务时间（Cron 表达式）
-      CRON_SCHEDULE: "0 1 * * *"
-      
-      # 可选配置：推送方式 (pushplus/wxpusher/telegram/serverchan)
-      PUSH_METHOD: ""
-      # PushPlus 推送配置
-      PUSHPLUS_TOKEN: ""
-      # Telegram 推送配置
-      TELEGRAM_BOT_TOKEN: ""
-      TELEGRAM_CHAT_ID: ""
-      # WxPusher 推送配置
-      WXPUSHER_SPT: ""
-      # ServerChan 推送配置
-      SERVERCHAN_SPT: ""
-```
-
-**Cron 定时任务配置：**
-- `0 1 * * *` - 每天凌晨1点（默认）
-- `0 */6 * * *` - 每6小时
-- `30 8 * * *` - 每天早上8:30
-
-**步骤2：** 启动容器
+在本仓库目录下使用自带的 `docker-compose.yml`。已有 `.env` 的部署可直接执行构建和启动命令。
 
 ```bash
-docker-compose up -d
+# 仅首次部署使用，curl.txt 中放入之前复制的完整命令
+cp -n .env.example .env
+python3 set-cookie.py curl.txt
+# 编辑 .env 设置 READ_NUM、CRON_SCHEDULE、PUSH_METHOD 和相应的推送配置
+
+docker compose up -d --build wxread
+docker compose logs --tail 30 wxread
 ```
 
-**步骤3：** 查看日志和测试
+使用 Compose v1 时将 `docker compose` 换成 `docker-compose`。定时任务使用上海时区，`7 8 * * *` 表示每天 08:07。手动执行 `main.py` 会实际运行一整轮阅读并触发推送。
 
-```bash
-# 查看日志
-docker-compose logs -f
+#### 登录状态与恢复
 
-# 测试运行
-docker-compose exec wxread python /app/main.py
-```
-
-**Docker 说明：**
-- 镜像地址：`ghcr.io/findmover/wxread:latest`
-- 支持多架构：linux/amd64 和 linux/arm64
-- 推送代码到仓库会自动构建最新镜像
+- 以 `WXREAD_CURL_BASH` 中的登录信息初始化。启动时和阅读遇到鉴权失败时尝试续期。成功响应里的 `wr_*` 更新会覆盖同名值，保留完整的 `wr_skey` 及轮换的 `wr_rt`。过期的值不会继续发送。
+- Compose 将 `login` 命名卷挂到 `/var/lib/wxread`。状态文件 `cookies.json` 按权限 `0600` 原子替换。重建容器会复用该卷，`docker compose down -v` 会删除它。直接运行脚本时默认写入当前目录下的 `.wxread/`，可用 `WXREAD_STATE_DIR` 指定私有目录。GitHub Actions 的临时运行器不跨任务保存状态。
+- 启动续期失败时仍尝试阅读。阅读被拒且续期明确被拒，或续期后重试仍被拒时，脚本通过已配置的渠道提醒重新登录。超时、服务异常和状态文件错误会分别报告。
+- 收到重新登录提醒后，在网页版重新登录并复制新的 `read` 请求到 `curl.txt`。运行 `python3 set-cookie.py curl.txt`，再执行 `docker compose up -d --force-recreate wxread`。新的登录配置会优先于旧缓存，成功后更新状态文件，无需清卷。
+- `.env`、`curl.txt` 和状态文件都含有登录凭据。限制文件访问权限，导入后及时移除临时的 `curl.txt`。如果状态文件损坏，先移走该文件并保留私有备份，确认 `.env` 内登录信息可用后重新启动。
 
 ***
 ## Attention 📢

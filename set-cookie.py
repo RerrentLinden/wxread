@@ -48,7 +48,7 @@ if not cookie:
 if not cookie:
     sys.exit("错误：curl 里既没有 cookie 头也没有 -b 参数。")
 
-names = [c.split("=", 1)[0].strip() for c in cookie.split("; ") if "=" in c]
+names = [c.split("=", 1)[0].strip() for c in cookie.split(";") if "=" in c]
 wr = [n for n in names if n.startswith("wr_")]
 if not wr:
     sys.exit(f"错误：cookie 里没有 wr_* 字段（只看到 {', '.join(names[:6])}），可能未登录。")

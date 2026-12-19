@@ -1,14 +1,19 @@
 # main.py 主逻辑：包括字段拼接、模拟请求
-import json
-import time
-import random
-import logging
 import hashlib
-import requests
+import json
+import logging
+import os
+import random
+import time
 import urllib.parse
-from push import push
-from log_utils import setup_logging
+from enum import Enum, auto
+
+import requests
+
 from config import data, headers, cookies, READ_NUM, PUSH_METHOD
+from login_state import LoginState, StateError
+from log_utils import setup_logging
+from push import push
 
 
 # 加密盐及其它默认值
@@ -27,7 +32,7 @@ SYNCKEY_REPAIR_DELAY = 5
 # 网络抖动（DNS 解析失败、连接超时等）不应终止整轮阅读，重试后继续。
 NETWORK_RETRY_LIMIT = 5
 NETWORK_RETRY_DELAY = 15
-AUTH_ERROR_CODES = {-2012, -2013}
+AUTH_ERROR_CODES = {-2010, -2012, -2013}
 
 
 def encode_data(data):
@@ -49,163 +54,163 @@ def cal_hash(input_string):
 
     return hex(_7032f5 + _cc1055)[2:].lower()
 
-def get_wr_skey():
-    """刷新cookie密钥"""
-    for cookie_data in COOKIE_DATA_VARIANTS:
+
+class Renewal(Enum):
+    OK = auto()
+    REJECTED = auto()
+    UNAVAILABLE = auto()
+
+
+class TaskError(Exception):
+    """可直接发给用户的失败原因。"""
+
+
+LOGIN_EXPIRED = "微信读书登录已失效，自动续期未能恢复。请重新登录网页版并更新 WXREAD_CURL_BASH。"
+
+
+def post(url, payload, state):
+    response = requests.post(
+        url, headers=headers, cookies=state.cookies(), allow_redirects=False,
+        data=json.dumps(payload, separators=(',', ':')), timeout=REQUEST_TIMEOUT,
+    )
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    return response, body if isinstance(body, dict) else {}
+
+
+def auth_failed(response, body):
+    code = body.get("errCode")
+    return response.status_code == 401 or (
+        response.status_code in (200, 400, 403)
+        and type(code) is int and code in AUTH_ERROR_CODES
+    )
+
+
+def successful(response, body):
+    return (200 <= response.status_code < 300
+            and body.get("errCode") in (None, 0)
+            and body.get("succ") == 1)
+
+
+def renew(state):
+    rejected = 0
+    for payload in COOKIE_DATA_VARIANTS:
         try:
-            response = requests.post(
-                RENEW_URL,
-                headers=headers,
-                cookies=cookies,
-                data=json.dumps(cookie_data, separators=(',', ':')),
-                timeout=REQUEST_TIMEOUT,
-            )
+            response, body = post(RENEW_URL, payload, state)
         except requests.RequestException as exc:
-            logging.warning(f"refresh_cookie 请求失败，payload={cookie_data}，原因：{exc}")
+            logging.warning("登录续期请求失败（%s）。", type(exc).__name__)
             continue
 
-        if 'wr_skey' in response.cookies:
-            return response.cookies['wr_skey'][:8]
-    return None
+        if auth_failed(response, body):
+            rejected += 1
+            continue
+        if successful(response, body):
+            # 即使只轮换了刷新凭据，下一次请求也应使用新值。
+            state.accept(response)
+            if any(c.name == "wr_skey" and c.value for c in response.cookies):
+                logging.info("微信读书登录续期成功。")
+                return Renewal.OK
+        logging.warning("续期未取得有效凭据，HTTP %s。", response.status_code)
 
-def fix_no_synckey():
-    response = requests.post(
-        FIX_SYNCKEY_URL,
-        headers=headers,
-        cookies=cookies,
-        data=json.dumps({"bookIds":["3300060341"]}, separators=(',', ':')),
-        timeout=REQUEST_TIMEOUT,
-    )
-    response.raise_for_status()
+    return Renewal.REJECTED if rejected == len(COOKIE_DATA_VARIANTS) else Renewal.UNAVAILABLE
 
-refresh_print = setup_logging()
 
-def refresh_cookie(strict=True):
-    logging.info("刷新 cookie")
-    new_skey = get_wr_skey()
-    if new_skey:
-        cookies['wr_skey'] = new_skey
-        logging.info(f"密钥刷新成功，新密钥：{new_skey[:2]}***")
-        logging.info("重新本次阅读。")
-        return True
+def read(state, refresh_print):
+    # 启动时续期失败仍可使用现有会话，阅读被拒后再判断是否需要重新登录。
+    if renew(state) != Renewal.OK:
+        logging.warning("启动时未能续期，继续验证现有登录状态。")
 
-    ERROR_CODE = "无法获取新密钥，当前登录状态可能已失效，终止运行。"
-    if strict:
-        logging.error(ERROR_CODE)
-        push(ERROR_CODE, PUSH_METHOD, is_success=False)
-        raise Exception(ERROR_CODE)
+    last_time = int(time.time()) - 30
+    repair_attempts = network_failures = completed = 0
+    retried_auth = False
+    logging.info("一共需要阅读 %d 次。", READ_NUM)
 
-    logging.warning("启动时未获取到新密钥，保留现有 cookie 继续尝试阅读。")
-    return False
+    while completed < READ_NUM:
+        now = int(time.time())
+        payload = data.copy()
+        payload.pop("s")
+        payload.update(ct=now, rt=now - last_time, ts=now * 1000 + random.randint(0, 1000),
+                       rn=random.randint(0, 1000))
+        payload["sg"] = hashlib.sha256(f"{payload['ts']}{payload['rn']}{KEY}".encode()).hexdigest()
+        payload["s"] = cal_hash(encode_data(payload))
 
-# renewal 失败不等于当前阅读会话已失效；启动时刷新失败也继续尝试阅读。
-refresh_cookie(strict=False)
-index = 1
-lastTime = int(time.time()) - 30
-synckey_repair_attempts = 0
-network_failures = 0
-logging.info(f"一共需要阅读 {READ_NUM} 次。")
+        refresh_print(f"阅读进度: 第 {completed + 1}/{READ_NUM} 次，已完成 {completed * 0.5:.1f} 分钟")
+        try:
+            response, body = post(READ_URL, payload, state)
+        except requests.RequestException as exc:
+            if network_failures >= NETWORK_RETRY_LIMIT:
+                raise TaskError(f"阅读请求重试 {NETWORK_RETRY_LIMIT} 次后仍失败（{type(exc).__name__}）。") from exc
+            network_failures += 1
+            retry_delay = NETWORK_RETRY_DELAY * network_failures
+            logging.warning("阅读请求失败（%s），%d 秒后重试。", type(exc).__name__, retry_delay)
+            time.sleep(retry_delay)
+            continue
 
-while index <= READ_NUM:
-    data.pop('s')
-    thisTime = int(time.time())
-    data['ct'] = thisTime
-    data['rt'] = thisTime - lastTime
-    data['ts'] = int(thisTime * 1000) + random.randint(0, 1000)
-    data['rn'] = random.randint(0, 1000)
-    data['sg'] = hashlib.sha256(f"{data['ts']}{data['rn']}{KEY}".encode()).hexdigest()
-    data['s'] = cal_hash(encode_data(data))
+        network_failures = 0
+        if auth_failed(response, body):
+            if retried_auth:
+                raise TaskError(LOGIN_EXPIRED)
+            logging.warning("阅读接口拒绝了当前登录，尝试续期。")
+            result = renew(state)
+            if result == Renewal.REJECTED:
+                raise TaskError(LOGIN_EXPIRED)
+            if result == Renewal.UNAVAILABLE:
+                raise TaskError("阅读鉴权失败，续期接口未返回有效结果，暂时无法确认登录是否过期。")
+            retried_auth = True
+            continue
 
-    refresh_print(f"阅读进度: 第 {index}/{READ_NUM} 次，已完成 {(index - 1) * 0.5:.1f} 分钟")
-    logging.debug("data: %s", data)
-    try:
-        response = requests.post(
-            READ_URL,
-            headers=headers,
-            cookies=cookies,
-            data=json.dumps(data, separators=(',', ':')),
-            timeout=REQUEST_TIMEOUT,
-        )
-    except requests.RequestException as exc:
-        network_failures += 1
-        if network_failures > NETWORK_RETRY_LIMIT:
-            ERROR_CODE = f"阅读请求连续失败 {NETWORK_RETRY_LIMIT} 次，终止运行：{exc}"
-            logging.error(ERROR_CODE)
-            push(ERROR_CODE, PUSH_METHOD, is_success=False)
-            raise RuntimeError(ERROR_CODE) from exc
+        if not successful(response, body):
+            code = body.get("errCode")
+            detail = f"，errCode={code}" if type(code) is int else ""
+            raise TaskError(f"阅读接口异常，HTTP {response.status_code}{detail}。")
 
-        retry_delay = NETWORK_RETRY_DELAY * network_failures
-        logging.warning(
-            "阅读请求失败（%d/%d），%d 秒后重试：%s",
-            network_failures,
-            NETWORK_RETRY_LIMIT,
-            retry_delay,
-            exc,
-        )
-        time.sleep(retry_delay)
-        # 不推进 index，回到循环顶部用新的时间戳重新签名后重试。
-        continue
-
-    network_failures = 0
-
-    try:
-        resData = response.json()
-    except ValueError as exc:
-        ERROR_CODE = f"read 接口返回非 JSON 响应，HTTP {response.status_code}。"
-        logging.error(ERROR_CODE)
-        push(ERROR_CODE, PUSH_METHOD, is_success=False)
-        raise RuntimeError(ERROR_CODE) from exc
-
-    logging.debug("response: %s", resData)
-
-    if 'succ' in resData:
-        if 'synckey' in resData:
-            synckey_repair_attempts = 0
-            lastTime = thisTime
-            index += 1
+        retried_auth = False
+        state.accept(response)
+        if "synckey" in body:
+            repair_attempts = 0
+            last_time = now
+            completed += 1
             time.sleep(30)
-            refresh_print(f"阅读进度: 第 {min(index, READ_NUM + 1) - 1}/{READ_NUM} 次，已完成 {(index - 1) * 0.5:.1f} 分钟")
-        else:
-            synckey_repair_attempts += 1
-            if synckey_repair_attempts > SYNCKEY_REPAIR_LIMIT:
-                ERROR_CODE = f"连续 {SYNCKEY_REPAIR_LIMIT} 次未恢复 synckey，终止运行。"
-                logging.error(ERROR_CODE)
-                push(ERROR_CODE, PUSH_METHOD, is_success=False)
-                raise RuntimeError(ERROR_CODE)
+            refresh_print(f"阅读进度: 第 {completed}/{READ_NUM} 次，已完成 {completed * 0.5:.1f} 分钟")
+            continue
 
-            logging.warning(
-                "无 synckey，尝试修复（%d/%d）...",
-                synckey_repair_attempts,
-                SYNCKEY_REPAIR_LIMIT,
-            )
-            try:
-                fix_no_synckey()
-            except requests.RequestException as exc:
-                ERROR_CODE = f"synckey 修复请求失败：{exc}"
-                logging.error(ERROR_CODE)
-                push(ERROR_CODE, PUSH_METHOD, is_success=False)
-                raise RuntimeError(ERROR_CODE) from exc
-            time.sleep(SYNCKEY_REPAIR_DELAY)
+        if repair_attempts >= SYNCKEY_REPAIR_LIMIT:
+            raise TaskError(f"连续 {SYNCKEY_REPAIR_LIMIT} 次未恢复 synckey，终止运行。")
+        repair_attempts += 1
+        logging.warning("无 synckey，尝试修复（%d/%d）...", repair_attempts, SYNCKEY_REPAIR_LIMIT)
+        try:
+            repair, result = post(FIX_SYNCKEY_URL, {"bookIds": ["3300060341"]}, state)
+        except requests.RequestException as exc:
+            raise TaskError(f"synckey 修复请求失败（{type(exc).__name__}）。") from exc
+        if not 200 <= repair.status_code < 300:
+            raise TaskError(f"synckey 修复请求失败，HTTP {repair.status_code}。")
+        if result and result.get("errCode") in (None, 0) and result.get("succ", 1) == 1:
+            state.accept(repair)
+        time.sleep(SYNCKEY_REPAIR_DELAY)
+
+    return completed
+
+
+def main():
+    refresh_print = setup_logging()
+    try:
+        state = LoginState(cookies, os.getenv("WXREAD_STATE_DIR", ".wxread"))
+        completed = read(state, refresh_print)
+    except (StateError, TaskError) as exc:
+        logging.error("%s", exc)
+        push(str(exc), PUSH_METHOD, is_success=False)
+        return 1
+
+    logging.info("阅读脚本已完成。")
+    if PUSH_METHOD:
+        logging.info("开始推送...")
+        push(f"微信读书自动阅读完成。\n阅读时长：{completed * 0.5} 分钟。", PUSH_METHOD, is_success=True)
     else:
-        err_code = resData.get('errCode')
-        err_msg = resData.get('errMsg')
-        logging.warning(
-            "read 接口返回异常：HTTP %s，errCode=%s，errMsg=%s",
-            response.status_code,
-            err_code,
-            err_msg,
-        )
+        logging.info("未配置推送渠道，跳过推送。")
+    return 0
 
-        if err_code in AUTH_ERROR_CODES:
-            logging.warning("检测到登录/鉴权异常，尝试刷新 cookie...")
-        else:
-            logging.warning("未识别为已知鉴权错误，保留现有刷新流程尝试恢复...")
-        refresh_cookie()
 
-logging.info("阅读脚本已完成。")
-
-if PUSH_METHOD not in (None, ''):
-    logging.info("开始推送...")
-    push(f"微信读书自动阅读完成。\n阅读时长：{(index - 1) * 0.5} 分钟。", PUSH_METHOD, is_success=True)
-else:
-    logging.info("未配置推送渠道，跳过推送。")
+if __name__ == "__main__":
+    raise SystemExit(main())

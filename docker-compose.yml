@@ -14,9 +14,16 @@ services:
 
     environment:
       TZ: "Asia/Shanghai"
+      WXREAD_STATE_DIR: /var/lib/wxread
+
+    volumes:
+      - login:/var/lib/wxread
 
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "5"
+
+volumes:
+  login:

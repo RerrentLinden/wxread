@@ -103,7 +103,7 @@ def convert(curl_command):
     
     # 解析 cookie 字符串
     if cookie_string:
-        for cookie in cookie_string.split('; '):
+        for cookie in cookie_string.split(';'):
             if '=' in cookie:
                 key, value = cookie.split('=', 1)
                 cookies[key.strip()] = value.strip()
